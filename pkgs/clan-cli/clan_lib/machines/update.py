@@ -378,6 +378,7 @@ def _copy_closure(
             "--to",
             target_url,
             "--no-check-sigs",
+            "--substitute-on-destination",
             config_path,
         ],
         local=not isinstance(build_host, Remote),
