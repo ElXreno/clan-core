@@ -43,6 +43,11 @@ in
             anyCertificateEnabled = lib.any (machineConfig: machineConfig.settings.certificate.enable or true) (
               builtins.attrValues (roles.server.machines or { })
             );
+            anyPqcCertificateEnabled = lib.any (
+              machineConfig:
+              (machineConfig.settings.certificate.enable or true)
+              && (machineConfig.settings.hostKeys.mldsa44Ed25519.enable or false)
+            ) (builtins.attrValues (roles.server.machines or { }));
             # Collect searchDomains from all servers in this instance
             allServerSearchDomains = lib.flatten (
               lib.mapAttrsToList (_name: machineConfig: machineConfig.settings.certificate.searchDomains or [ ]) (
@@ -69,10 +74,36 @@ in
               '';
             };
 
-            programs.ssh.knownHosts.ssh-ca = lib.mkIf anyCertificateEnabled {
-              certAuthority = true;
-              extraHostNames = builtins.map (domain: "*.${domain}") searchDomains;
-              publicKey = config.clan.core.vars.generators.openssh-ca.files."id_ed25519.pub".value;
+            clan.core.vars.generators.openssh-ca-mldsa44-ed25519 = lib.mkIf anyPqcCertificateEnabled {
+              share = true;
+              files.id_mldsa44_ed25519.deploy = false;
+              files."id_mldsa44_ed25519.pub" = {
+                deploy = false;
+                secret = false;
+              };
+              runtimeInputs = [
+                pkgs.openssh
+              ];
+              script = ''
+                ssh-keygen -t mldsa44-ed25519 -N "" -C "" -f "$out"/id_mldsa44_ed25519
+              '';
+            };
+
+            programs.ssh.knownHosts = {
+              ssh-ca = lib.mkIf anyCertificateEnabled {
+                certAuthority = true;
+                extraHostNames = builtins.map (domain: "*.${domain}") searchDomains;
+                publicKey = config.clan.core.vars.generators.openssh-ca.files."id_ed25519.pub".value;
+              };
+              ssh-ca-mldsa44-ed25519 = lib.mkIf (
+                anyPqcCertificateEnabled
+                && config.clan.core.vars.generators.openssh-ca-mldsa44-ed25519.files."id_mldsa44_ed25519.pub".exists
+              ) {
+                certAuthority = true;
+                extraHostNames = builtins.map (domain: "*.${domain}") searchDomains;
+                publicKey =
+                  config.clan.core.vars.generators.openssh-ca-mldsa44-ed25519.files."id_mldsa44_ed25519.pub".value;
+              };
             };
           };
       };
@@ -96,6 +127,8 @@ in
           generateRootKey = lib.mkEnableOption "Generates an SSH key pair for ssh root access.";
 
           hostKeys.rsa.enable = lib.mkEnableOption "generating a RSA host key";
+
+          hostKeys.mldsa44Ed25519.enable = lib.mkEnableOption "generating a hybrid ML-DSA-44 + Ed25519 host key";
 
           certificate = {
             enable = lib.mkOption {
@@ -201,6 +234,70 @@ in
                 '';
               };
 
+              openssh-ca-mldsa44-ed25519 = lib.mkIf (
+                settings.certificate.enable && settings.hostKeys.mldsa44Ed25519.enable
+              ) {
+                share = true;
+                files.id_mldsa44_ed25519.deploy = false;
+                files."id_mldsa44_ed25519.pub" = {
+                  deploy = false;
+                  secret = false;
+                };
+                runtimeInputs = [
+                  pkgs.openssh
+                ];
+                script = ''
+                  ssh-keygen -t mldsa44-ed25519 -N "" -C "" -f "$out"/id_mldsa44_ed25519
+                '';
+              };
+
+              openssh-mldsa44-ed25519 = lib.mkIf settings.hostKeys.mldsa44Ed25519.enable {
+                files."ssh.id_mldsa44_ed25519" = { };
+                files."ssh.id_mldsa44_ed25519.pub".secret = false;
+                runtimeInputs = [
+                  pkgs.coreutils
+                  pkgs.openssh
+                ];
+                script = ''
+                  ssh-keygen -t mldsa44-ed25519 -N "" -C "" -f "$out"/ssh.id_mldsa44_ed25519
+                '';
+              };
+
+              openssh-cert-mldsa44-ed25519 = lib.mkIf (
+                settings.certificate.enable && settings.hostKeys.mldsa44Ed25519.enable
+              ) {
+                files."ssh.id_mldsa44_ed25519-cert.pub".secret = false;
+                dependencies = [
+                  "openssh-mldsa44-ed25519"
+                  "openssh-ca-mldsa44-ed25519"
+                ];
+                validation = {
+                  name = config.clan.core.settings.machine.name;
+                  domains = lib.genAttrs searchDomains lib.id;
+                };
+                runtimeInputs = [
+                  pkgs.openssh
+                  pkgs.jq
+                ];
+                script =
+                  let
+                    domains = lib.uniqueStrings searchDomains;
+                  in
+                  ''
+                    ssh-keygen \
+                      -s $in/openssh-ca-mldsa44-ed25519/id_mldsa44_ed25519 \
+                      -I ${config.clan.core.settings.machine.name} \
+                      -h \
+                      -n ${
+                        lib.concatMapStringsSep "," (
+                          d: "${lib.toLower config.clan.core.settings.machine.name}.${d}"
+                        ) domains
+                      } \
+                      $in/openssh-mldsa44-ed25519/ssh.id_mldsa44_ed25519.pub
+                    mv $in/openssh-mldsa44-ed25519/ssh.id_mldsa44_ed25519-cert.pub "$out"/ssh.id_mldsa44_ed25519-cert.pub
+                  '';
+              };
+
               openssh = {
                 files."ssh.id_ed25519" = { };
                 files."ssh.id_ed25519.pub".secret = false;
@@ -214,10 +311,42 @@ in
               };
             };
 
-            programs.ssh.knownHosts.ssh-ca = lib.mkIf settings.certificate.enable {
-              certAuthority = true;
-              extraHostNames = builtins.map (domain: "*.${domain}") searchDomains;
-              publicKey = config.clan.core.vars.generators.openssh-ca.files."id_ed25519.pub".value;
+            programs.ssh.knownHosts = {
+              ssh-ca = lib.mkIf settings.certificate.enable {
+                certAuthority = true;
+                extraHostNames = builtins.map (domain: "*.${domain}") searchDomains;
+                publicKey = config.clan.core.vars.generators.openssh-ca.files."id_ed25519.pub".value;
+              };
+              ssh-ca-mldsa44-ed25519 = lib.mkIf (
+                settings.certificate.enable
+                && settings.hostKeys.mldsa44Ed25519.enable
+                && config.clan.core.vars.generators.openssh-ca-mldsa44-ed25519.files."id_mldsa44_ed25519.pub".exists
+              ) {
+                certAuthority = true;
+                extraHostNames = builtins.map (domain: "*.${domain}") searchDomains;
+                publicKey =
+                  config.clan.core.vars.generators.openssh-ca-mldsa44-ed25519.files."id_mldsa44_ed25519.pub".value;
+              };
+              clan-sshd-self-ed25519 = {
+                hostNames = [
+                  "localhost"
+                  config.networking.hostName
+                ]
+                ++ (lib.optional (config.networking.domain != null) config.networking.fqdn);
+                publicKey = config.clan.core.vars.generators.openssh.files."ssh.id_ed25519.pub".value;
+              };
+              clan-sshd-self-mldsa44-ed25519 = lib.mkIf (
+                settings.hostKeys.mldsa44Ed25519.enable
+                && config.clan.core.vars.generators.openssh-mldsa44-ed25519.files."ssh.id_mldsa44_ed25519.pub".exists
+              ) {
+                hostNames = [
+                  "localhost"
+                  config.networking.hostName
+                ]
+                ++ (lib.optional (config.networking.domain != null) config.networking.fqdn);
+                publicKey =
+                  config.clan.core.vars.generators.openssh-mldsa44-ed25519.files."ssh.id_mldsa44_ed25519.pub".value;
+              };
             };
 
             services.openssh = {
@@ -230,6 +359,12 @@ in
                 && config.clan.core.vars.generators.openssh-cert.files."ssh.id_ed25519-cert.pub".exists
               ) config.clan.core.vars.generators.openssh-cert.files."ssh.id_ed25519-cert.pub".path;
 
+              extraConfig = lib.mkIf (
+                settings.certificate.enable
+                && settings.hostKeys.mldsa44Ed25519.enable
+                && config.clan.core.vars.generators.openssh-cert-mldsa44-ed25519.files."ssh.id_mldsa44_ed25519-cert.pub".exists
+              ) "HostCertificate ${config.clan.core.vars.generators.openssh-cert-mldsa44-ed25519.files."ssh.id_mldsa44_ed25519-cert.pub".path}\n";
+
               hostKeys = [
                 {
                   path = config.clan.core.vars.generators.openssh.files."ssh.id_ed25519".path;
@@ -239,16 +374,11 @@ in
               ++ lib.optional settings.hostKeys.rsa.enable {
                 path = config.clan.core.vars.generators.openssh-rsa.files."ssh.id_rsa".path;
                 type = "rsa";
+              }
+              ++ lib.optional settings.hostKeys.mldsa44Ed25519.enable {
+                path = config.clan.core.vars.generators.openssh-mldsa44-ed25519.files."ssh.id_mldsa44_ed25519".path;
+                type = "mldsa44-ed25519";
               };
-            };
-
-            programs.ssh.knownHosts.clan-sshd-self-ed25519 = {
-              hostNames = [
-                "localhost"
-                config.networking.hostName
-              ]
-              ++ (lib.optional (config.networking.domain != null) config.networking.fqdn);
-              publicKey = config.clan.core.vars.generators.openssh.files."ssh.id_ed25519.pub".value;
             };
           };
       };
